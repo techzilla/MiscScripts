@@ -1,0 +1,77 @@
+filter {
+  # Parse RFC5424 STRUCTURED-DATA that is already in [log][syslog][structured_data] as a STRING
+  ruby {
+    code => '
+      # RFC 5424-compliant unescape:
+      #  \" -> "   \\ -> \   \] -> ]
+      # any other \X stays as-is (invalid escape must not be altered)
+      def unesc_value(s)
+        s.gsub(/\\(.)/) do |m|
+          c = $1
+          if c == "\"" || c == "\\" || c == "]"
+            c
+          else
+            m
+          end
+        end
+      end
+
+      sd_field = event.get("[log][syslog][structured_data]")
+      # nothing to do
+      if sd_field.nil? || sd_field == "-"
+        return
+      end
+
+      # If it is already parsed (a Hash), leave it alone
+      if sd_field.is_a?(Hash)
+        return
+      end
+
+      # Ensure we are working with a string
+      unless sd_field.is_a?(String)
+        event.tag("_sd_not_string")
+        return
+      end
+
+      sd = sd_field
+
+      # Some UIs show surrounding quotes when viewing JSON; strip only if BOTH ends are quotes
+      if sd.length >= 2 && sd[0] == "\"" && sd[-1] == "\""
+        sd = sd[1...-1]
+      end
+
+      # Collect all SD-ELEMENTs: [SD-ID (SP key="value")...]
+      # - SD-ID: any non-space, non-] chars
+      # - PARAM: key="...(allow escaped quotes/backslashes/])..."
+      blocks = sd.scan(/\[([^\s\]]+)((?:\s+[^\]=]+="(?:[^"\\]|\\.)*")*)\]/)
+
+      out = {}  # flattened: "SDID.param" => value or [values]
+
+      blocks.each do |sdid, params|
+        params.scan(/\s+([^\]=]+)="((?:[^"\\]|\\.)*)"/) do |k, v|
+          key = "#{sdid}.#{k}"
+          val = unesc_value(v)
+
+          if out.key?(key)
+            cur = out[key]
+            if cur.is_a?(Array)
+              cur << val
+            else
+              out[key] = [cur, val]
+            end
+          else
+            out[key] = val
+          end
+        end
+      end
+
+      if out.any?
+        event.set("[log][syslog][structured_data]", out)
+      else
+        # keep original string if nothing parsed; tag for visibility
+        event.tag("_sd_empty_after_parse")
+      end
+    '
+    tag_on_exception => ["_sd_ruby_exception"]
+  }
+}
